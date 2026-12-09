@@ -69,10 +69,17 @@ Measured on the same Linux x86_64 VM (Python 3.12.16 for runtime venv comparison
 - **JPEG (`optimize=True`)**: `0.925 s` (encode-dominated)
 - **PNG**: `0.613 s` (Python heap overhead `0.1 MiB`; native Pillow canvas `~48 MiB`)
 
-*Benchmark limitation*: Live network timings depend on upstream Google CDN latency and vary run-to-run; install size, package count, CLI cold start, and offline 4K stitch are deterministic local measurements.
+### 120-Tile Real Artwork Optimization (`3QFHLJgXCmQm2Q`, `z=4`, 4833×5684, 2-core Linux VM)
+
+| Stage | v2 Initial | v2 Optimized | Speedup | What Changed |
+| --- | --- | --- | --- | --- |
+| `fetch` (best concurrency) | `1.581 s` (75.9 tiles/s) | **`1.180 s` (101.7 tiles/s)** | **1.34x** | Offloaded AES decrypt + Pillow decode + write off the asyncio event loop; 64 KiB stream chunks + upfront `Content-Length` check |
+| `resume_verify` (120 cached tiles) | `0.416 s` | **`0.036 s`** | **11.5x** | Parallel verification + atomic CRC32 integrity index (`tiles.index.json`) with full Pillow fallback |
+| `stitch` (4833×5684 JPEG) | `2.599 s` | **`1.324 s`** | **1.96x** | Removed redundant `raw.copy()`, bounded parallel tile decoding (`ThreadPoolExecutor`), fast single-pass JPEG default (`optimize=False`) |
+
+*Benchmark limitation*: Live network timings depend on upstream Google CDN latency and vary run-to-run; install size, package count, CLI cold start, resume verification, and offline stitch are deterministic local measurements.
 
 ## 5. Known Limitations & Future Considerations
 
-1. **Per-tile resume verification on huge tile counts**: Validating every cached tile via `Image.open().load()` guarantees corruption detection (~3 ms/tile), which is instant for hundreds of tiles (~0.3–1.5 s) but could take ~15–30 s on 10,000+ tile gigapixel artworks. A future optimization can add an optional SHA-256 sidecar index (`tiles.sha256`) verified by fast streaming hash.
-2. **Multi-artwork batching**: Intentionally removed from the core library to avoid complex batch state machines. Users and AI Agents can compose shell loops, `xargs -P`, or Python `asyncio` around `artx download --json`.
-3. **EXIF on BigTIFF / pyvips**: Pillow supports EXIF embedding for JPEG/WebP/TIFF; BigTIFF and pyvips users should use `--write-sidecar`.
+1. **Multi-artwork batching**: Intentionally removed from the core library to avoid complex batch state machines. Users and AI Agents can compose shell loops, `xargs -P`, or Python `asyncio` around `artx download --json`.
+2. **EXIF on BigTIFF / pyvips**: Pillow supports EXIF embedding for JPEG/WebP/TIFF; BigTIFF and pyvips users should use `--write-sidecar`.

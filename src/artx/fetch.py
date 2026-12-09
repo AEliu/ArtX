@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import io
+import json
 import os
 import random
 import time
 import urllib.parse
+import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,6 +34,7 @@ from .models import (
     Manifest,
     TileSpec,
     atomic_write_bytes,
+    atomic_write_text,
 )
 from .resolve import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -47,7 +51,9 @@ ENCRYPTION_MARKER = b"\x0a\x0a\x0a\x0a"
 
 DEFAULT_WORKERS = 16
 MAX_TILE_BYTES = 32 * 1024 * 1024  # 32 MiB cap per tile
+STREAM_CHUNK_SIZE = 65_536
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+TILE_INDEX_FILENAME = "tiles.index.json"
 
 ProgressCallback = Callable[[int, int], None]
 
@@ -170,6 +176,86 @@ def is_valid_cached_tile(path: Path, *, max_width: int, max_height: int) -> bool
         return False
 
 
+def _load_tile_index(cache_dir: Path) -> dict[str, tuple[int, int]]:
+    """Load `tiles.index.json` mapping `filename -> (size_bytes, crc32)`."""
+    index_path = cache_dir / TILE_INDEX_FILENAME
+    if not index_path.is_file():
+        return {}
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries: dict[str, tuple[int, int]] = {}
+    for key, val in raw.items():
+        if (
+            isinstance(key, str)
+            and isinstance(val, list)
+            and len(val) == 2
+            and isinstance(val[0], int)
+            and isinstance(val[1], int)
+        ):
+            entries[key] = (val[0], val[1])
+    return entries
+
+
+def _save_tile_index(cache_dir: Path, entries: dict[str, tuple[int, int]]) -> None:
+    """Atomically persist `tiles.index.json` for fast bit-verified resume."""
+    payload = json.dumps({k: [v[0], v[1]] for k, v in entries.items()}, separators=(",", ":"))
+    atomic_write_text(cache_dir / TILE_INDEX_FILENAME, payload)
+
+
+def _verify_cached_tile_entry(
+    tile_path: Path,
+    indexed: tuple[int, int] | None,
+    *,
+    max_width: int,
+    max_height: int,
+) -> tuple[bool, tuple[int, int] | None]:
+    """Verify a cached tile using fast CRC32 when indexed, falling back to full Pillow decode."""
+    try:
+        stat = tile_path.stat()
+    except OSError:
+        return False, None
+    if not tile_path.is_file() or stat.st_size == 0:
+        return False, None
+
+    if indexed is not None:
+        expected_size, expected_crc = indexed
+        if stat.st_size == expected_size:
+            try:
+                data = tile_path.read_bytes()
+                if (zlib.crc32(data) & 0xFFFFFFFF) == expected_crc:
+                    return True, indexed
+            except OSError:
+                return False, None
+        return False, None
+
+    # Not in index (e.g. external tiles or crash before index flush): full Pillow decode + index
+    try:
+        data = tile_path.read_bytes()
+        validate_tile_bytes(data, max_width=max_width, max_height=max_height)
+        return True, (len(data), zlib.crc32(data) & 0xFFFFFFFF)
+    except (OSError, TileCorruptionError):
+        return False, None
+
+
+def _decrypt_validate_and_store_tile(
+    payload: bytes,
+    tile_path: Path,
+    *,
+    max_width: int,
+    max_height: int,
+) -> tuple[int, int]:
+    """Off-event-loop worker: decrypt, full-decode validate, CRC32 checksum, and atomically write tile."""
+    decrypted = decrypt_tile_if_needed(payload)
+    validate_tile_bytes(decrypted, max_width=max_width, max_height=max_height)
+    crc = zlib.crc32(decrypted) & 0xFFFFFFFF
+    atomic_write_bytes(tile_path, decrypted)
+    return len(decrypted), crc
+
+
 class CacheLock:
     """Cross-process advisory file lock on `<cache_dir>/.lock`."""
 
@@ -237,7 +323,7 @@ def _unlock_file(handle: IO[bytes]) -> None:
 
 
 async def run_blocking[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    """Run blocking disk I/O in a thread, ensuring started writes finish even under cancellation."""
+    """Run blocking CPU/disk work in a thread, ensuring started writes finish even under cancellation."""
     task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
     try:
         return await asyncio.shield(task)
@@ -259,31 +345,35 @@ def resolve_cache_dir(cache_root: Path, manifest: Manifest) -> Path:
     return cache_root / manifest.cache_key
 
 
-async def _download_single_tile(
+async def _download_and_store_single_tile(
     client: httpx.AsyncClient,
     spec: TileSpec,
+    tile_path: Path,
     *,
-    referer: str,
+    headers: dict[str, str],
     max_width: int,
     max_height: int,
     retry_policy: RetryPolicy,
     max_tile_bytes: int,
-) -> bytes:
-    """Fetch, decrypt, and validate a single tile with bounded retries and safe redirect handling."""
+) -> tuple[int, int]:
+    """Fetch, decrypt, validate, and atomically store a single tile without blocking the event loop."""
     last_error: Exception | None = None
 
     for attempt in range(1, retry_policy.max_attempts + 1):
-        current_url = spec.url
         try:
             payload = await _fetch_tile_bytes_once(
                 client,
-                current_url,
-                referer=referer,
+                spec.url,
+                headers=headers,
                 max_bytes=max_tile_bytes,
             )
-            decrypted = decrypt_tile_if_needed(payload)
-            validate_tile_bytes(decrypted, max_width=max_width, max_height=max_height)
-            return decrypted
+            return await run_blocking(
+                _decrypt_validate_and_store_tile,
+                payload,
+                tile_path,
+                max_width=max_width,
+                max_height=max_height,
+            )
         except _RetryableHttpError as exc:
             last_error = exc
             if attempt >= retry_policy.max_attempts:
@@ -314,11 +404,10 @@ async def _fetch_tile_bytes_once(
     client: httpx.AsyncClient,
     url: str,
     *,
-    referer: str,
+    headers: dict[str, str],
     max_bytes: int,
 ) -> bytes:
     current_url = url
-    headers = {"Referer": referer, "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}
 
     for hop in range(MAX_REDIRECTS + 1):
         async with client.stream("GET", current_url, headers=headers, follow_redirects=False) as response:
@@ -343,25 +432,92 @@ async def _fetch_tile_bytes_once(
                 )
 
             content_type = response.headers.get("content-type", "").lower()
-            if content_type and not (
-                "image" in content_type or "octet-stream" in content_type
-            ):
+            if content_type and not ("image" in content_type or "octet-stream" in content_type):
                 raise TileCorruptionError(
                     f"Unexpected non-image Content-Type {content_type!r} for tile response"
                 )
 
+            content_length = response.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > max_bytes:
+                        raise TileCorruptionError(
+                            f"Tile Content-Length ({content_length} bytes) exceeds limit ({max_bytes} bytes)"
+                        )
+                except ValueError:
+                    pass
+
             chunks: list[bytes] = []
             total = 0
-            async for chunk in response.aiter_bytes():
+            async for chunk in response.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
                 total += len(chunk)
                 if total > max_bytes:
                     raise TileCorruptionError(
                         f"Tile response exceeded maximum allowed size ({max_bytes} bytes)"
                     )
                 chunks.append(chunk)
-            return b"".join(chunks)
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     raise FetchError(f"Tile request exceeded maximum redirects ({MAX_REDIRECTS})")
+
+
+def _scan_existing_cache(
+    specs: list[TileSpec],
+    tiles_dir: Path,
+    tile_index: dict[str, tuple[int, int]],
+    *,
+    max_width: int,
+    max_height: int,
+) -> tuple[int, int, list[TileSpec], dict[str, tuple[int, int]], bool]:
+    """Validate existing cached tiles in parallel using fast CRC32 index with Pillow fallback."""
+    existing: list[TileSpec] = []
+    missing: list[TileSpec] = []
+    for spec in specs:
+        if (tiles_dir / spec.filename).exists():
+            existing.append(spec)
+        else:
+            missing.append(spec)
+
+    if not existing:
+        return 0, 0, missing, dict(tile_index), False
+
+    updated_index = dict(tile_index)
+    index_dirty = False
+    cached_count = 0
+    repaired_count = 0
+
+    def _check(spec: TileSpec) -> tuple[TileSpec, bool, tuple[int, int] | None]:
+        path = tiles_dir / spec.filename
+        ok, entry = _verify_cached_tile_entry(
+            path,
+            tile_index.get(spec.filename),
+            max_width=max_width,
+            max_height=max_height,
+        )
+        return spec, ok, entry
+
+    max_threads = min(os.cpu_count() or 4, 8, len(existing))
+    if max_threads <= 1:
+        results = [_check(spec) for spec in existing]
+    else:
+        with ThreadPoolExecutor(max_workers=max_threads) as pool:
+            results = list(pool.map(_check, existing))
+
+    for spec, ok, entry in results:
+        if ok and entry is not None:
+            cached_count += 1
+            if tile_index.get(spec.filename) != entry:
+                updated_index[spec.filename] = entry
+                index_dirty = True
+        else:
+            (tiles_dir / spec.filename).unlink(missing_ok=True)
+            if spec.filename in updated_index:
+                del updated_index[spec.filename]
+                index_dirty = True
+            repaired_count += 1
+            missing.append(spec)
+
+    return cached_count, repaired_count, missing, updated_index, index_dirty
 
 
 async def fetch_tiles_async(
@@ -396,32 +552,24 @@ async def fetch_tiles_async(
 
         specs = list(iter_tile_specs(manifest))
         total = len(specs)
-        cached_count = 0
-        repaired_count = 0
-        missing_specs: list[TileSpec] = []
+        tile_index = _load_tile_index(cache_dir)
 
-        # Validate existing cached tiles rather than trusting existence alone.
-        for spec in specs:
-            tile_path = tiles_dir / spec.filename
-            if tile_path.exists():
-                valid = await run_blocking(
-                    is_valid_cached_tile,
-                    tile_path,
-                    max_width=tile_width,
-                    max_height=tile_height,
-                )
-                if valid:
-                    cached_count += 1
-                    continue
-                tile_path.unlink(missing_ok=True)
-                repaired_count += 1
-            missing_specs.append(spec)
+        cached_count, repaired_count, missing_specs, updated_index, index_dirty = await run_blocking(
+            _scan_existing_cache,
+            specs,
+            tiles_dir,
+            tile_index,
+            max_width=tile_width,
+            max_height=tile_height,
+        )
 
         completed = cached_count
         if on_progress is not None and cached_count > 0:
             on_progress(completed, total)
 
         if not missing_specs:
+            if index_dirty:
+                await run_blocking(_save_tile_index, cache_dir, updated_index)
             return FetchResult(
                 cache_dir=cache_dir,
                 manifest_path=manifest_path,
@@ -438,6 +586,10 @@ async def fetch_tiles_async(
         downloaded_count = 0
         errors: list[str] = []
         pending_iter = iter(missing_specs)
+        tile_headers = {
+            "Referer": manifest.canonical_url,
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
 
         owns_client = client is None
         limits = httpx.Limits(
@@ -453,20 +605,22 @@ async def fetch_tiles_async(
         )
 
         async def _worker() -> None:
-            nonlocal completed, downloaded_count
+            nonlocal completed, downloaded_count, index_dirty
             for spec in pending_iter:
                 try:
-                    tile_bytes = await _download_single_tile(
+                    tile_path = tiles_dir / spec.filename
+                    entry = await _download_and_store_single_tile(
                         http_client,
                         spec,
-                        referer=manifest.canonical_url,
+                        tile_path,
+                        headers=tile_headers,
                         max_width=tile_width,
                         max_height=tile_height,
                         retry_policy=policy,
                         max_tile_bytes=max_tile_bytes,
                     )
-                    tile_path = tiles_dir / spec.filename
-                    await run_blocking(atomic_write_bytes, tile_path, tile_bytes)
+                    updated_index[spec.filename] = entry
+                    index_dirty = True
                     downloaded_count += 1
                     completed += 1
                     if on_progress is not None:
@@ -490,6 +644,8 @@ async def fetch_tiles_async(
                     if msg not in errors:
                         errors.append(msg)
         finally:
+            if index_dirty:
+                await run_blocking(_save_tile_index, cache_dir, updated_index)
             if owns_client:
                 await http_client.aclose()
 

@@ -265,3 +265,37 @@ def test_cache_lock_prevents_concurrent_process_corruption(tmp_path: Path) -> No
     finally:
         stop.set()
         proc.join(timeout=5.0)
+
+
+def test_fetch_crc32_index_detects_bitflip_and_repairs(tmp_path: Path) -> None:
+    manifest = _sample_manifest(nx=2, ny=1)
+    good_jpeg = _make_jpeg_bytes()
+    cache_dir = tmp_path / "crc-cache"
+    requests_seen = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests_seen
+        requests_seen += 1
+        return httpx.Response(200, content=good_jpeg, headers={"Content-Type": "image/jpeg"})
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            r1 = await fetch_tiles_async(manifest, cache_dir=cache_dir, workers=2, client=client)
+            assert r1.downloaded_tiles == 2
+            assert (cache_dir / "tiles.index.json").is_file()
+
+            # Flip a single byte in tile (0, 0) while preserving exact file size
+            t0 = cache_dir / "tiles" / "0-0-0.tile"
+            raw = bytearray(t0.read_bytes())
+            raw[len(raw) // 2] ^= 0xFF
+            t0.write_bytes(bytes(raw))
+
+            r2 = await fetch_tiles_async(manifest, cache_dir=cache_dir, workers=2, client=client)
+            assert r2.is_complete
+            assert r2.cached_tiles == 1
+            assert r2.repaired_tiles == 1
+            assert r2.downloaded_tiles == 1
+            assert requests_seen == 3
+
+    asyncio.run(_run())
+

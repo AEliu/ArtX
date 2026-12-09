@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from importlib import import_module
 from pathlib import Path
@@ -405,31 +406,39 @@ def _open_validated_tile(
     expected_w: int,
     expected_h: int,
 ) -> Image.Image:
-    """Open, fully decode, validate dimensions, and convert one tile to RGB."""
+    """Open, fully decode, validate dimensions, and return an RGB tile without redundant copying."""
+    raw: Image.Image | None = None
     try:
-        with closing(Image.open(path)) as raw:
-            raw.load()
-            w, h = raw.size
-            if w < expected_w or h < expected_h or w > tile_width or h > tile_height:
-                raise StitchError(
-                    f"Tile ({x}, {y}) has invalid dimensions {w}x{h} "
-                    f"(expected at least {expected_w}x{expected_h}, max {tile_width}x{tile_height})",
-                    details={"x": x, "y": y, "width": w, "height": h},
-                )
-            rgb = raw.convert("RGB") if raw.mode != "RGB" else raw.copy()
+        raw = Image.open(path)
+        raw.load()
+        w, h = raw.size
+        if w < expected_w or h < expected_h or w > tile_width or h > tile_height:
+            raise StitchError(
+                f"Tile ({x}, {y}) has invalid dimensions {w}x{h} "
+                f"(expected at least {expected_w}x{expected_h}, max {tile_width}x{tile_height})",
+                details={"x": x, "y": y, "width": w, "height": h},
+            )
+        if raw.mode != "RGB":
+            rgb = raw.convert("RGB")
+            raw.close()
+            raw = rgb
+        if w != expected_w or h != expected_h:
+            cropped = raw.crop((0, 0, expected_w, expected_h))
+            raw.close()
+            return cropped
+        return raw
     except StitchError:
+        if raw is not None:
+            raw.close()
         raise
     except (OSError, UnidentifiedImageError, ValueError) as exc:
+        if raw is not None:
+            raw.close()
         raise StitchError(
             f"Tile ({x}, {y}) at '{path}' is corrupted or unreadable: {exc}",
             details={"x": x, "y": y, "path": str(path)},
             hint="Delete the corrupted tile or re-run `artx fetch` to automatically repair it.",
         ) from exc
-
-    if rgb.width != expected_w or rgb.height != expected_h:
-        with closing(rgb):
-            return rgb.crop((0, 0, expected_w, expected_h))
-    return rgb
 
 
 def _stitch_pillow(
@@ -441,6 +450,7 @@ def _stitch_pillow(
     quality: int,
     write_exif: bool,
     overwrite: bool,
+    optimize_jpeg: bool = False,
 ) -> None:
     level = manifest.selected_level
     tile_w = manifest.tile_info.tile_width
@@ -448,16 +458,23 @@ def _stitch_pillow(
     img_w = manifest.image_width
     img_h = manifest.image_height
 
+    tile_tasks: list[tuple[int, int, int, int, int, int, Path]] = []
+    for y in range(level.num_tiles_y):
+        top = y * tile_h
+        expected_h = min(tile_h, img_h - top)
+        for x in range(level.num_tiles_x):
+            left = x * tile_w
+            expected_w = min(tile_w, img_w - left)
+            tile_tasks.append((x, y, left, top, expected_w, expected_h, tile_paths[(x, y)]))
+
+    decode_workers = min(os.cpu_count() or 4, 8, len(tile_tasks))
+
     with closing(Image.new("RGB", (img_w, img_h))) as canvas:
-        for y in range(level.num_tiles_y):
-            top = y * tile_h
-            expected_h = min(tile_h, img_h - top)
-            for x in range(level.num_tiles_x):
-                left = x * tile_w
-                expected_w = min(tile_w, img_w - left)
+        if decode_workers <= 1 or len(tile_tasks) <= 4:
+            for x, y, left, top, expected_w, expected_h, path in tile_tasks:
                 with closing(
                     _open_validated_tile(
-                        tile_paths[(x, y)],
+                        path,
                         x=x,
                         y=y,
                         tile_width=tile_w,
@@ -467,6 +484,52 @@ def _stitch_pillow(
                     )
                 ) as tile_img:
                     canvas.paste(tile_img, (left, top))
+        else:
+            # Bounded sliding window keeps at most 2 * decode_workers decoded tiles in RAM
+            # while libjpeg/libpng release the GIL across CPU cores.
+            max_in_flight = decode_workers * 2
+            pending: list[tuple[int, int, Future[Image.Image]]] = []
+            task_iter = iter(tile_tasks)
+
+            with ThreadPoolExecutor(max_workers=decode_workers) as pool:
+                def _submit_next() -> bool:
+                    item = next(task_iter, None)
+                    if item is None:
+                        return False
+                    x, y, left, top, expected_w, expected_h, path = item
+                    fut = pool.submit(
+                        _open_validated_tile,
+                        path,
+                        x=x,
+                        y=y,
+                        tile_width=tile_w,
+                        tile_height=tile_h,
+                        expected_w=expected_w,
+                        expected_h=expected_h,
+                    )
+                    pending.append((left, top, fut))
+                    return True
+
+                try:
+                    for _ in range(max_in_flight):
+                        if not _submit_next():
+                            break
+                    idx = 0
+                    while idx < len(pending):
+                        left, top, fut = pending[idx]
+                        idx += 1
+                        with closing(fut.result()) as tile_img:
+                            canvas.paste(tile_img, (left, top))
+                        _submit_next()
+                except Exception:
+                    for _, _, fut in pending[idx:]:
+                        fut.cancel()
+                        if fut.done() and not fut.cancelled():
+                            try:
+                                fut.result().close()
+                            except Exception:
+                                pass
+                    raise
 
         save_kwargs: dict[str, Any] = {}
         pil_format = {
@@ -478,7 +541,7 @@ def _stitch_pillow(
 
         if fmt in {OutputFormat.JPG, OutputFormat.WEBP}:
             save_kwargs["quality"] = quality
-        if fmt is OutputFormat.JPG:
+        if fmt is OutputFormat.JPG and optimize_jpeg:
             save_kwargs["optimize"] = True
         if write_exif:
             if fmt is OutputFormat.PNG:
