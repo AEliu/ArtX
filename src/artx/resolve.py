@@ -327,11 +327,19 @@ def parse_tile_info_xml(xml_data: bytes | str) -> TileInfo:
     if root.tag != "TileInfo":
         raise ProtocolError(f"Unexpected tile XML root element <{root.tag}> (expected <TileInfo>)")
 
+    raw_w = root.attrib.get("tile_width")
+    if raw_w is None:
+        raw_w = root.attrib.get("@tile_width")
+    raw_h = root.attrib.get("tile_height")
+    if raw_h is None:
+        raw_h = root.attrib.get("@tile_height")
+    if raw_w is None or raw_h is None:
+        raise ProtocolError("TileInfo XML is missing tile_width / tile_height attributes")
     try:
-        tile_width = int(root.attrib.get("tile_width", root.attrib["@tile_width"]))
-        tile_height = int(root.attrib.get("tile_height", root.attrib["@tile_height"]))
-    except (KeyError, ValueError) as exc:
-        raise ProtocolError("TileInfo XML is missing valid integer tile_width / tile_height attributes") from exc
+        tile_width = int(raw_w)
+        tile_height = int(raw_h)
+    except ValueError as exc:
+        raise ProtocolError("TileInfo XML has non-integer tile_width / tile_height attributes") from exc
 
     levels: list[PyramidLevel] = []
     for index, elem in enumerate(root.findall("pyramid_level")):
