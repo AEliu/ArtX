@@ -1,5 +1,7 @@
 # ArtX
 
+**English** | [简体中文](docs/README.zh-CN.md)
+
 A lightweight, reliable, high-efficiency CLI tool for resolving, fetching, and stitching high-resolution artwork images from Google Arts & Culture — designed for both humans and AI Agents.
 
 ## Core Architecture
