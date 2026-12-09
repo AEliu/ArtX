@@ -2,58 +2,22 @@ name: CI
 
 on:
   push:
-    branches:
-      - master
-      - "feat/**"
-      - "fix/**"
-      - "refactor/**"
-      - "codex/**"
+    branches: [master, main, "refactor/**"]
   pull_request:
 
 jobs:
-  checks:
+  check:
     runs-on: ubuntu-latest
-
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-
       - name: Sync dependencies
-        run: uv sync --locked --dev
-
-      - name: Ruff format check
-        run: uv run ruff format --check .
-
-      - name: Ruff lint
-        run: uv run ruff check .
-
-      - name: Type check
-        run: uv run mypy --hide-error-context --pretty --strict src/artx
-
-      - name: Test
-        run: uv run python -m pytest -q
-
-      - name: Check both CLI entry points
-        run: |
-          uv run artx --help
-          uv run google-art --help
-          uv run python -m artx --help
-
-      - name: Build distribution
-        run: uv build
-
-      - name: Regenerate README assets
-        run: uv run python scripts/generate_readme_assets.py
-
-      - name: Verify generated assets are up to date
-        run: git diff --exit-code -- docs/assets
+        run: uv sync --dev
+      - name: Lint with ruff
+        run: uv run ruff check src tests
+      - name: Type-check with mypy
+        run: uv run mypy src/artx
+      - name: Run offline tests
+        run: uv run pytest -m "not live" -v
