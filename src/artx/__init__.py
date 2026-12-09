@@ -1,3 +1,7 @@
-from .cli import main
+"""ArtX — Resolve, Fetch, and Stitch high-resolution Google Arts & Culture images."""
 
-__all__ = ["main"]
+from __future__ import annotations
+
+__version__ = "0.5.0.dev0"
+
+__all__ = ["__version__"]
